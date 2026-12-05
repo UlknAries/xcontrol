@@ -96,7 +96,12 @@ public sealed record EngineSnapshot(
     PadState Pad, double MouseRawX, double MouseRawY, double MouseStickX, double MouseStickY,
     int HeldInputs, int ActiveBindings, string ProfileName,
     double TickRateHz, double MaxTickMs, long LateTicks, long Submits, long Reconnects,
-    double InputLatencyAvgMs, double InputLatencyMaxMs, long InputLatencySamples);
+    double InputLatencyAvgMs, double InputLatencyMaxMs, long InputLatencySamples)
+{
+    /// <summary>Simulated cursor coordinates in the preview field, from 0 to 1.</summary>
+    public double PreviewCursorX { get; init; } = 0.5;
+    public double PreviewCursorY { get; init; } = 0.5;
+}
 
 /// <summary>
 /// Owns the virtual pad and the translation loop. Independent of any UI: input arrives through
@@ -107,6 +112,7 @@ public sealed class ControllerEngine : IDisposable
     readonly Func<IVirtualPad> _padFactory;
     readonly object _lock = new();
     readonly HashSet<InputId> _held = [];
+    readonly HashSet<int> _physicalKeys = [];
     readonly MouseStickTranslator _translator = new(new MouseSettings());
     readonly Thread _thread;
     readonly CancellationTokenSource _stop = new();
@@ -116,11 +122,16 @@ public sealed class ControllerEngine : IDisposable
     CompiledProfile _profile = new(new Profile());
     bool _enabled, _focus = true, _preview, _disposed;
     double _mdx, _mdy;
+    double _leftTrigger, _rightTrigger;
     PadState _last;
     long _lastSubmitTicks;
     string? _error;
     EngineStatus _status = EngineStatus.Off;
     double _rawX, _rawY, _stickX, _stickY;
+    bool _previewCursor;
+    double _previewCursorX = 0.5, _previewCursorY = 0.5;
+    double _previewCursorWidth = 240, _previewCursorHeight = 240;
+    double _previewCursorSpeed = 240;
     long _lateTicks, _submits, _reconnects, _tickCount;
     double _maxTickMs, _rateHz;
     long _rateWindowStart, _rateWindowCount;
@@ -166,7 +177,33 @@ public sealed class ControllerEngine : IDisposable
     public bool PreviewMouse
     {
         get { lock (_lock) return _preview; }
-        set { lock (_lock) { _preview = value; if (!value) { _mdx = _mdy = 0; _translator.Reset(); } } }
+        set
+        {
+            lock (_lock)
+            {
+                if (_preview == value) return;
+                _preview = value;
+                if (!value && !_enabled) { _mdx = _mdy = 0; _translator.Reset(); }
+            }
+        }
+    }
+
+    /// <summary>Configure local preview bounds and pointer speed at full stick, in physical pixels per second.</summary>
+    public void ConfigureCursorPreview(bool active, double width = 240, double height = 240, double fullStickSpeed = 240)
+    {
+        lock (_lock)
+        {
+            if (active && !_previewCursor) _previewCursorX = _previewCursorY = 0.5;
+            _previewCursor = active;
+            _previewCursorWidth = double.IsFinite(width) ? Math.Max(1, width) : 240;
+            _previewCursorHeight = double.IsFinite(height) ? Math.Max(1, height) : 240;
+            _previewCursorSpeed = double.IsFinite(fullStickSpeed) ? Math.Clamp(fullStickSpeed, 60, 1200) : 240;
+        }
+    }
+
+    public void ResetCursorPreview()
+    {
+        lock (_lock) _previewCursorX = _previewCursorY = 0.5;
     }
 
     public void SetProfile(Profile p)
@@ -203,6 +240,17 @@ public sealed class ControllerEngine : IDisposable
         }
     }
 
+    /// <summary>Track physical keys independently of focus/enable state, including both sides of modifiers.</summary>
+    public void ObserveKeyboard(int virtualKey, bool down)
+    {
+        lock (_lock)
+        {
+            if (_disposed) return;
+            if (down) _physicalKeys.Add(virtualKey);
+            else _physicalKeys.Remove(virtualKey);
+        }
+    }
+
     public void MouseMove(int dx, int dy)
     {
         lock (_lock)
@@ -224,6 +272,8 @@ public sealed class ControllerEngine : IDisposable
         _mdx = _mdy = 0;
         _translator.Reset();
         _stickX = _stickY = 0;
+        _leftTrigger = _rightTrigger = 0;
+        _previewCursorX = _previewCursorY = 0.5;
     }
 
     public void SetEnabled(bool on)
@@ -257,7 +307,11 @@ public sealed class ControllerEngine : IDisposable
             return new EngineSnapshot(_enabled, _status, _error, _pad?.IsConnected == true, _focus, _last,
                 _rawX, _rawY, _stickX, _stickY, _held.Count, _profile.ActiveBindingCount, _profile.Name,
                 _rateHz, _maxTickMs, _lateTicks, _submits, _reconnects,
-                _latCount == 0 ? 0 : _latSumMs / _latCount, _latMaxMs, _latCount);
+                _latCount == 0 ? 0 : _latSumMs / _latCount, _latMaxMs, _latCount)
+            {
+                PreviewCursorX = _previewCursorX,
+                PreviewCursorY = _previewCursorY,
+            };
     }
 
     // ---- loop -------------------------------------------------------------------------------
@@ -316,9 +370,36 @@ public sealed class ControllerEngine : IDisposable
             }
             else { _stickX = _stickY = 0; }
 
+            if (_preview && _previewCursor)
+            {
+                // Integrate every engine tick so short stick pulses and smoothing tails are preserved.
+                // Preview-only pointer speed approximates the game's stick-to-cursor response.
+                // It does not change the translated stick or virtual-pad reports.
+                var distance = _previewCursorSpeed * dt;
+                _previewCursorX = Math.Clamp(_previewCursorX + _stickX * distance / _previewCursorWidth, 0, 1);
+                _previewCursorY = Math.Clamp(_previewCursorY - _stickY * distance / _previewCursorHeight, 0, 1);
+            }
+
             state = _enabled && _focus && _status == EngineStatus.Running
                 ? _profile.Resolve(_held, _profile.Mouse.Target == MouseTarget.None ? 0 : _stickX, _stickY)
                 : PadState.Neutral;
+            if (_enabled && _focus && _status == EngineStatus.Running)
+            {
+                var triggerSettings = _profile.TriggerSimulation;
+                var smoothTriggers = !triggerSettings.RequireHold
+                    || (_profile.TriggerHoldInput is { } hold && (_held.Contains(hold)
+                        || _physicalKeys.Any(key => InputId.NormalizeVk(key) == hold.Code)));
+                _leftTrigger = RampTrigger(_leftTrigger, state.LeftTrigger, dt,
+                    !smoothTriggers ? 0 : _leftTrigger < state.LeftTrigger ? triggerSettings.LeftPressMs : triggerSettings.LeftReleaseMs);
+                _rightTrigger = RampTrigger(_rightTrigger, state.RightTrigger, dt,
+                    !smoothTriggers ? 0 : _rightTrigger < state.RightTrigger ? triggerSettings.RightPressMs : triggerSettings.RightReleaseMs);
+                state = state with
+                {
+                    LeftTrigger = (byte)Math.Round(_leftTrigger),
+                    RightTrigger = (byte)Math.Round(_rightTrigger),
+                };
+            }
+            else _leftTrigger = _rightTrigger = 0;
             // heartbeat every 250 ms so the pad never looks stale
             send = state != _last || nowTicks - _lastSubmitTicks > Stopwatch.Frequency / 4;
         }
@@ -362,6 +443,15 @@ public sealed class ControllerEngine : IDisposable
             _rateWindowStart = nowTicks; _rateWindowCount = 0;
         }
         _tickCount++;
+    }
+
+    static double RampTrigger(double current, byte target, double dt, double durationMs)
+    {
+        if (durationMs <= 0 || dt <= 0) return target;
+        var maxStep = 255.0 * dt * 1000 / durationMs;
+        if (target > current) return Math.Min(target, current + maxStep);
+        if (target < current) return Math.Max(target, current - maxStep);
+        return current;
     }
 
     void EnsureConnected(long nowTicks)

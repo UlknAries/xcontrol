@@ -185,7 +185,7 @@ public sealed class InputHook : IDisposable
         _hookTicks += d; HookCalls++;
         if (d > _hookMaxTicks) _hookMaxTicks = d;
     }
-    /// <summary>Raised for every key down/up seen while the user is capturing a rebind (see <see cref="CaptureMode"/>).</summary>
+    /// <summary>Let input reach the UI while capturing bindings instead of sending it to the virtual pad.</summary>
     public volatile bool CaptureMode;
 
     public InputHook(ControllerEngine engine)
@@ -282,12 +282,20 @@ public sealed class InputHook : IDisposable
             {
                 Interlocked.Increment(ref KeyEvents);
                 var id = InputId.Key(vk);
+                _engine.ObserveKeyboard(vk, down);
 
                 switch (id.Code)
                 {
                     case 0x11: _ctrl = down; break;
                     case 0x10: _shift = down; break;
                     case 0x12: _alt = down; break;
+                }
+
+                if (CaptureMode)
+                {
+                    _swallowedDown.Remove(id);
+                    _engine.Input(id, false);
+                    return Native.CallNextHookEx(0, nCode, wParam, lParam);
                 }
 
                 if (down && !_swallowedDown.Contains(id) && IsToggle(id.Code))
@@ -345,7 +353,7 @@ public sealed class InputHook : IDisposable
             var msg = (int)wParam;
             if (AcceptInjected || (flags & LLMHF_INJECTED) == 0)
             {
-                if (msg == WM_MOUSEMOVE) return _engine.ShouldCaptureCursor() ? 1 : Native.CallNextHookEx(0, nCode, wParam, lParam);
+                if (msg == WM_MOUSEMOVE) return !CaptureMode && _engine.ShouldCaptureCursor() ? 1 : Native.CallNextHookEx(0, nCode, wParam, lParam);
 
                 Interlocked.Increment(ref MouseEvents);
                 int code = 0; bool down = false, pulse = false;
@@ -364,6 +372,12 @@ public sealed class InputHook : IDisposable
                 if (code != 0)
                 {
                     var id = InputId.Mouse(code);
+                    if (CaptureMode)
+                    {
+                        _swallowedDown.Remove(id);
+                        _engine.Input(id, false);
+                        return Native.CallNextHookEx(0, nCode, wParam, lParam);
+                    }
                     if (pulse)
                     {
                         if (_engine.ShouldHandle(id))
@@ -397,6 +411,7 @@ public sealed class InputHook : IDisposable
     {
         if (msg == WM_INPUT)
         {
+            if (CaptureMode) return 0;
             try
             {
                 uint size = 0;

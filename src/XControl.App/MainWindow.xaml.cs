@@ -1,4 +1,5 @@
 using System.IO;
+using System.Globalization;
 using System.Windows.Automation;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -53,6 +54,7 @@ public partial class MainWindow : Window
     };
 
     readonly DispatcherTimer _ui = new() { Interval = TimeSpan.FromMilliseconds(100) };
+    readonly DispatcherTimer _previewUi = new(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(16) };
     readonly DispatcherTimer _commitDebounce = new() { Interval = TimeSpan.FromMilliseconds(300) };
     readonly Dictionary<string, (TextBlock Value, Ellipse Dot)> _status = [];
     readonly Dictionary<InputId, Button> _keyButtons = [];
@@ -65,9 +67,11 @@ public partial class MainWindow : Window
     Profile _active = null!;
     CompiledProfile _compiled = null!;
     bool _loading, _exiting;
+    bool _previewAtStickLimit;
     Action<InputId>? _captureInput;
     Action<Hotkey>? _captureHotkey;
     Ellipse _lsDot = null!, _rsDot = null!, _testDot = null!;
+    Ellipse _cursorDot = null!;
     Line _testRaw = null!;
 
     public MainWindow()
@@ -92,6 +96,7 @@ public partial class MainWindow : Window
         _loading = false;
         SelectProfile(chosen, persist: false);
         ProfileWarn.Text = string.Join("\n", Services.Store.Warnings);
+        ProfileWarn.Visibility = Services.Store.Warnings.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
         Services.Hook.ToggleRequested = () =>
         {
@@ -100,6 +105,8 @@ public partial class MainWindow : Window
             (Services.Engine.Enabled ? System.Media.SystemSounds.Asterisk : System.Media.SystemSounds.Hand).Play();
         };
 
+        _previewUi.Tick += (_, _) => UpdateMousePreview();
+        IsVisibleChanged += (_, _) => SyncMousePreview();
         _ui.Tick += (_, _) => UpdateUi();
         _ui.Start();
         _commitDebounce.Tick += (_, _) => { _commitDebounce.Stop(); CommitProfile(); };
@@ -174,6 +181,16 @@ public partial class MainWindow : Window
         TestCanvas.Children.Add(new Line { X1 = 4, Y1 = 120, X2 = 236, Y2 = 120, Stroke = Grey, Opacity = 0.4 });
         _testRaw = new Line { X1 = 120, Y1 = 120, X2 = 120, Y2 = 120, Stroke = Amber, StrokeThickness = 3 };
         TestCanvas.Children.Add(_testRaw);
+        foreach (var position in new[] { 60.0, 120.0, 180.0 })
+        {
+            CursorPreviewCanvas.Children.Add(new Line { X1 = position, Y1 = 0, X2 = position, Y2 = 240, Stroke = Grey, Opacity = 0.18 });
+            CursorPreviewCanvas.Children.Add(new Line { X1 = 0, Y1 = position, X2 = 240, Y2 = position, Stroke = Grey, Opacity = 0.18 });
+        }
+        _cursorDot = new Ellipse { Width = 12, Height = 12, IsHitTestVisible = false };
+        _cursorDot.SetResourceReference(Shape.FillProperty, "AccentBrush");
+        CursorPreviewCanvas.Children.Add(_cursorDot);
+        Canvas.SetLeft(_cursorDot, 114);
+        Canvas.SetTop(_cursorDot, 114);
     }
 
     static void Place(Ellipse dot, Canvas c, double x, double y)
@@ -185,6 +202,7 @@ public partial class MainWindow : Window
 
     void UpdateUi()
     {
+        SyncMousePreview();
         // nothing to draw while hidden in the tray or minimised
         if (!IsVisible || WindowState == WindowState.Minimized) { if (_trayToggle != null) UpdateTrayOnly(); return; }
         var s = Services.Engine.Snapshot();
@@ -193,21 +211,22 @@ public partial class MainWindow : Window
 
         var anyWin = !Services.Settings.OnlyWhenBrowserFocused;
         if (AnyWindowBox.IsChecked != anyWin) { _syncing = true; AnyWindowBox.IsChecked = anyWin; _syncing = false; }
-        ToggleBtn.Content = s.Enabled ? "ON" : "OFF";
+        ToggleBtn.Content = s.Enabled ? "Disable controller" : "Enable controller";
         var running = s.Enabled && s.Status == EngineStatus.Running;
-        ToggleBtn.Background = running ? Green : s.Enabled ? Amber : Grey;
-        ToggleBtn.Foreground = Brushes.White;
         HeaderDot.Fill = running ? Green : s.Enabled ? Amber : Grey;
-        HeaderStatus.Text = !s.Enabled ? "Controller is OFF"
-            : running ? (s.FocusActive ? "Controller is ON — translating input" : "Controller is ON — paused (browser not focused)")
-            : $"Controller requested ON — {StatusName(s.Status)}";
-        HeaderHint.Text = !s.Enabled ? $"Nothing is sent to the game. Press {Services.Settings.ToggleHotkey} anywhere to switch it on."
-            : s.Error ?? (s.FocusActive ? $"Press {Services.Settings.ToggleHotkey} to switch off. Mapped keys are hidden from other apps while ON."
-                                        : "Focus your browser or the Xbox app (or tick \"Work in any window\") to start translating.");
+        HeaderStatus.Text = !s.Enabled ? "Controller off"
+            : running ? (s.FocusActive ? "Controller on" : "Paused · waiting for your game")
+            : $"Connecting · {StatusName(s.Status)}";
+        HeaderHint.Text = !s.Enabled ? $"Your keyboard and mouse work normally. Shortcut: {Services.Settings.ToggleHotkey}"
+            : s.Error ?? (s.FocusActive ? $"Your keys control the gamepad. Pause with {Services.Settings.ToggleHotkey}."
+                                        : "Return to your browser or Xbox app, or allow input in any app.");
         if (_trayToggle != null) _trayToggle.Text = s.Enabled ? "Turn controller OFF" : "Turn controller ON";
         if (_tray != null) _tray.Text = "XControl — " + (s.Enabled ? "ON" : "OFF");
 
         var driver = Services.IsDriverInstalled();
+        ConnectionSummary.Text = s.PadConnected ? "Xbox controller connected" : s.Enabled ? StatusName(s.Status) : "Controller is ready to enable";
+        DriverSummary.Text = driver ? "ViGEmBus driver is installed. Your virtual controller connects when enabled."
+            : "ViGEmBus driver is missing. Open Help & troubleshooting to install it.";
         Set("Virtual controller", s.PadConnected ? "Connected — Xbox 360 controller (XInput)"
             : s.Enabled ? StatusName(s.Status) : "Not connected (created when switched ON)",
             s.PadConnected ? Green : s.Enabled ? Red : Grey);
@@ -233,21 +252,83 @@ public partial class MainWindow : Window
         Place(_lsDot, LsCanvas, p.LeftX / 32767.0, p.LeftY / 32767.0);
         Place(_rsDot, RsCanvas, p.RightX / 32767.0, p.RightY / 32767.0);
         LtBar.Value = p.LeftTrigger; RtBar.Value = p.RightTrigger;
+        LeftTriggerBar.Value = p.LeftTrigger; RightTriggerBar.Value = p.RightTrigger;
+        LeftTriggerValue.Text = $"{p.LeftTrigger / 255.0:P0}";
+        RightTriggerValue.Text = $"{p.RightTrigger / 255.0:P0}";
         var held = Enum.GetValues<PadButtons>().Where(b => b != PadButtons.None && p.Buttons.HasFlag(b)).Select(b => b.ToString());
         ButtonsText.Text = held.Any() ? string.Join("  ", held) : "—";
         AxesText.Text = $"LS ({p.LeftX,6},{p.LeftY,6})  RS ({p.RightX,6},{p.RightY,6})\nLT {p.LeftTrigger,3}  RT {p.RightTrigger,3}";
 
-        var mouseTab = Tabs.SelectedItem is TabItem { Header: "Mouse" };
-        Services.Engine.PreviewMouse = mouseTab;
-        if (mouseTab)
+    }
+
+    void SyncMousePreview()
+    {
+        if (_active == null || _cursorDot == null) return;
+        var active = IsVisible && WindowState != WindowState.Minimized && Tabs.SelectedItem == MouseTab;
+        Services.Engine.PreviewMouse = active;
+        var dpi = VisualTreeHelper.GetDpi(CursorPreviewCanvas);
+        Services.Engine.ConfigureCursorPreview(active && PreviewModeCombo.SelectedIndex == 1,
+            (CursorPreviewCanvas.Width - _cursorDot.Width) * dpi.DpiScaleX,
+            (CursorPreviewCanvas.Height - _cursorDot.Height) * dpi.DpiScaleY,
+            CursorPreviewSpeed.Value);
+        if (active && !_previewUi.IsEnabled) _previewUi.Start();
+        else if (!active) _previewUi.Stop();
+    }
+
+    void UpdateMousePreview()
+    {
+        if (!IsVisible || WindowState == WindowState.Minimized || Tabs.SelectedItem != MouseTab) return;
+        var s = Services.Engine.Snapshot();
+        // A tolerance is needed because smoothed stick values approach full output asymptotically.
+        var atLimit = s.MouseStickX * s.MouseStickX + s.MouseStickY * s.MouseStickY >= 0.99 * 0.99;
+        if (atLimit != _previewAtStickLimit)
+        {
+            _previewAtStickLimit = atLimit;
+            _testDot.Fill = atLimit ? Red : SelectedBrush;
+            if (atLimit) _cursorDot.Fill = Red;
+            else _cursorDot.SetResourceReference(Shape.FillProperty, "AccentBrush");
+        }
+        if (PreviewModeCombo.SelectedIndex == 1)
+        {
+            Canvas.SetLeft(_cursorDot, s.PreviewCursorX * (CursorPreviewCanvas.Width - _cursorDot.Width));
+            Canvas.SetTop(_cursorDot, s.PreviewCursorY * (CursorPreviewCanvas.Height - _cursorDot.Height));
+            CursorPreviewPosition.Text = $"Cursor X {s.PreviewCursorX:P0}  Y {s.PreviewCursorY:P0}";
+        }
+        else
         {
             Place(_testDot, TestCanvas, s.MouseStickX, s.MouseStickY);
             var k = 100.0 / MouseSettings.ReferenceRate;
             _testRaw.X2 = 120 + Math.Clamp(s.MouseRawX * k, -110, 110);
             _testRaw.Y2 = 120 + Math.Clamp(s.MouseRawY * k, -110, 110);
-            TestRaw.Text = $"Raw mouse   X {s.MouseRawX,8:F0}  Y {s.MouseRawY,8:F0} counts/s";
-            TestStick.Text = $"Right stick X {s.MouseStickX,7:F3}  Y {s.MouseStickY,7:F3}";
         }
+        TestRaw.Text = $"Raw mouse   X {s.MouseRawX,8:F0}  Y {s.MouseRawY,8:F0} counts/s";
+        TestStick.Text = $"Mouse stick X {s.MouseStickX,7:F3}  Y {s.MouseStickY,7:F3}";
+    }
+
+    void PreviewMode_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_active == null) return;
+        var cursor = PreviewModeCombo.SelectedIndex == 1;
+        TestCanvas.Visibility = cursor ? Visibility.Collapsed : Visibility.Visible;
+        CursorPreviewField.Visibility = CursorPreviewControls.Visibility = cursor ? Visibility.Visible : Visibility.Collapsed;
+        PreviewExplanation.Text = cursor
+            ? "Adjust preview speed to approximate your game's cursor response. Mouse settings on the left determine the stick output. This speed only affects the preview."
+            : "Faster movement pushes the stick farther. The stick returns to center when you stop.";
+        SyncMousePreview();
+        UpdateMousePreview();
+    }
+
+    void ResetPreviewCursor_Click(object sender, RoutedEventArgs e)
+    {
+        Services.Engine.ResetCursorPreview();
+        UpdateMousePreview();
+    }
+
+    void CursorPreviewSpeed_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (CursorPreviewSpeedValue == null) return;
+        CursorPreviewSpeedValue.Text = $"{e.NewValue:0} px/s";
+        SyncMousePreview();
     }
 
     void UpdateTrayOnly()
@@ -326,6 +407,7 @@ public partial class MainWindow : Window
 
     void SelectProfile(Profile p, bool persist)
     {
+        FlushPendingProfileChanges();
         _active = p;
         _compiled = new CompiledProfile(p);
         Services.Engine.SetProfile(p);
@@ -351,6 +433,13 @@ public partial class MainWindow : Window
         Services.Engine.SetProfile(_active);
         RefreshAll(skipSliders: true);
         if (problems.Count > 0) Log.Warn("Profile repaired: " + string.Join("; ", problems));
+    }
+
+    void FlushPendingProfileChanges()
+    {
+        if (!_commitDebounce.IsEnabled || _active == null) return;
+        _commitDebounce.Stop();
+        CommitProfile();
     }
 
     void NewProfile_Click(object sender, RoutedEventArgs e)
@@ -439,6 +528,7 @@ public partial class MainWindow : Window
         if (MessageBox.Show(this, $"Reset all bindings and mouse settings of '{_active.Name}' to the {(factory.Name == _active.Name ? "factory" : "Default")} layout?",
                 "Restore defaults", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
         _active.Bindings = factory.Bindings; _active.InputScales = factory.InputScales; _active.Mouse = factory.Mouse;
+        _active.TriggerSimulation = factory.TriggerSimulation;
         CommitProfile();
         RefreshAll();
     }
@@ -460,10 +550,21 @@ public partial class MainWindow : Window
         WarnText.Text = dups.Count == 0 ? "" : "⚠ Shared inputs: " + string.Join("; ",
             dups.Select(kv => $"{kv.Key.Display} → {string.Join(" + ", kv.Value.Select(c => Labels[c]))}"));
         if (!skipSliders) foreach (var r in _sliderRefresh) r();
+        RefreshMouseResponseMode();
+        RefreshTriggerActivationUi();
         UpdatePreview();
     }
 
     PadControl? SelectedControl => (ActionList.SelectedItem as ActionRow)?.Control;
+
+    void ActionList_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (BindingSelectionTitle == null) return;
+        var selected = SelectedControl;
+        BindingSelectionTitle.Text = selected is { } control ? "2  Assign a key to " + Labels[control] : "2  Select an action to assign a key";
+        ReplaceBindingButton.IsEnabled = AddBindingButton.IsEnabled = ClearBindingButton.IsEnabled = ResetBindingButton.IsEnabled = selected != null;
+        if (_active != null) RefreshKeyColors();
+    }
 
     void ActionList_DoubleClick(object sender, MouseButtonEventArgs e)
     {
@@ -480,6 +581,13 @@ public partial class MainWindow : Window
         CaptureSub.Text = "Press a key or click a mouse button (side buttons and wheel work too).";
         _captureHotkey = null;
         _captureInput = id => { EndCapture(); ApplyBinding(c, id, replace); };
+        ShowCaptureOverlay();
+    }
+
+    void ShowCaptureOverlay()
+    {
+        Services.Hook.CaptureMode = true;
+        Services.Engine.ReleaseAll();
         CaptureOverlay.Visibility = Visibility.Visible;
         CaptureOverlay.Focus();
     }
@@ -487,6 +595,7 @@ public partial class MainWindow : Window
     void EndCapture()
     {
         _captureInput = null; _captureHotkey = null;
+        Services.Hook.CaptureMode = false;
         CaptureOverlay.Visibility = Visibility.Collapsed;
     }
 
@@ -623,10 +732,12 @@ public partial class MainWindow : Window
     void Tabs_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (e.OriginalSource != Tabs) return;
+        if (_active == null) return;
+        SyncMousePreview();
         _pvHeld.Clear();
         UpdatePreview();
         RefreshKeyColors();
-        if (Tabs.SelectedItem is TabItem { Header: "Settings" }) RefreshSettingsUi();
+        if (Tabs.SelectedItem == SettingsTab) RefreshSettingsUi();
     }
 
     // window-level input: rebind capture + live preview ------------------------------------------
@@ -647,7 +758,7 @@ public partial class MainWindow : Window
                 return;
             }
             if (_captureInput != null) { e.Handled = true; _captureInput(InputId.Key(vk)); return; }
-            if (Tabs.SelectedItem is TabItem { Header: "Keybinds" } && !e.IsRepeat)
+            if (Tabs.SelectedItem == BindingsTab && !e.IsRepeat)
             {
                 _pvHeld.Add(InputId.Key(vk));
                 UpdatePreview(); RefreshKeyColors();
@@ -702,28 +813,8 @@ public partial class MainWindow : Window
         PresetCombo.ItemsSource = MousePresets.All.Keys.ToList();
         PresetCombo.SelectedIndex = 0;
 
-        void Slider(string label, string hint, double min, double max, double step, Func<MouseSettings, double> get, Action<MouseSettings, double> set)
-        {
-            var row = new Grid { Margin = new Thickness(0, 0, 0, 8) };
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(56) });
-            var name = new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, ToolTip = hint };
-            var sl = new Slider { Minimum = min, Maximum = max, TickFrequency = step, IsSnapToTickEnabled = true, ToolTip = hint };
-            AutomationProperties.SetName(sl, label);
-            var val = new TextBlock { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = Avalon.Right, FontFamily = new FontFamily("Consolas") };
-            Grid.SetColumn(sl, 1); Grid.SetColumn(val, 2);
-            row.Children.Add(name); row.Children.Add(sl); row.Children.Add(val);
-            SliderHost.Children.Add(row);
-            sl.ValueChanged += (_, _) =>
-            {
-                val.Text = sl.Value.ToString("0.00");
-                if (_loading) return;
-                set(_active.Mouse, sl.Value);
-                _commitDebounce.Stop(); _commitDebounce.Start();
-            };
-            _sliderRefresh.Add(() => { _loading = true; sl.Value = get(_active.Mouse); val.Text = sl.Value.ToString("0.00"); _loading = false; });
-        }
+        void Slider(string label, string hint, double min, double max, double step, Func<MouseSettings, double> get, Action<MouseSettings, double> set) =>
+            AddSettingSlider(SliderHost, label, hint, min, max, step, () => get(_active.Mouse), value => set(_active.Mouse, value));
 
         Slider("Horizontal sensitivity", "How far the stick moves for a given horizontal mouse speed.", 0.05, 5, 0.05, m => m.SensitivityX, (m, v) => m.SensitivityX = v);
         Slider("Vertical sensitivity", "How far the stick moves for a given vertical mouse speed.", 0.05, 5, 0.05, m => m.SensitivityY, (m, v) => m.SensitivityY = v);
@@ -734,6 +825,15 @@ public partial class MainWindow : Window
         Slider("Smoothing", "Averages mouse speed over time; higher = smoother but laggier.", 0, 0.9, 0.05, m => m.Smoothing, (m, v) => m.Smoothing = v);
         Slider("Acceleration", "Extra gain for fast movement.", 0, 3, 0.05, m => m.Acceleration, (m, v) => m.Acceleration = v);
 
+        AddSettingSlider(LeftTriggerSliderHost, "Press time", "Time for a full 0% → 100% press.", 0, 2000, 25,
+            () => _active.TriggerSimulation.LeftPressMs, value => _active.TriggerSimulation.LeftPressMs = value, "ms", "LT press time");
+        AddSettingSlider(LeftTriggerSliderHost, "Release time", "Time for a full 100% → 0% release.", 0, 2000, 25,
+            () => _active.TriggerSimulation.LeftReleaseMs, value => _active.TriggerSimulation.LeftReleaseMs = value, "ms", "LT release time");
+        AddSettingSlider(RightTriggerSliderHost, "Press time", "Time for a full 0% → 100% press.", 0, 2000, 25,
+            () => _active.TriggerSimulation.RightPressMs, value => _active.TriggerSimulation.RightPressMs = value, "ms", "RT press time");
+        AddSettingSlider(RightTriggerSliderHost, "Release time", "Time for a full 100% → 0% release.", 0, 2000, 25,
+            () => _active.TriggerSimulation.RightReleaseMs, value => _active.TriggerSimulation.RightReleaseMs = value, "ms", "RT release time");
+
         _sliderRefresh.Add(() =>
         {
             _loading = true;
@@ -743,11 +843,194 @@ public partial class MainWindow : Window
         });
     }
 
+    void AddSettingSlider(StackPanel host, string label, string hint, double min, double max, double step,
+        Func<double> get, Action<double> set, string unit = "", string? accessibleName = null)
+    {
+        var section = new StackPanel { Margin = new Thickness(0, 8, 0, 14) };
+        section.Children.Add(new TextBlock { Text = label, FontWeight = FontWeights.SemiBold });
+        section.Children.Add(new TextBlock { Text = hint, Style = (Style)FindResource("Hint"), FontSize = 12, Margin = new Thickness(0, 4, 0, 8) });
+        var row = new Grid();
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var slider = new Slider { Minimum = min, Maximum = max, TickFrequency = step, SmallChange = step, LargeChange = step * 5,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0), ToolTip = hint };
+        var valueBox = new TextBox { Width = 76, VerticalContentAlignment = VerticalAlignment.Center,
+            TextAlignment = TextAlignment.Right, ToolTip = $"Enter a value between {min} and {max} {unit}." };
+        var suffix = new TextBlock { Text = unit, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
+        AutomationProperties.SetName(slider, accessibleName ?? label);
+        AutomationProperties.SetName(valueBox, (accessibleName ?? label) + (unit.Length == 0 ? " value" : " in " + unit));
+        Grid.SetColumn(valueBox, 1); Grid.SetColumn(suffix, 2);
+        row.Children.Add(slider); row.Children.Add(valueBox); row.Children.Add(suffix);
+        section.Children.Add(row); host.Children.Add(section);
+
+        string Format(double value) => value.ToString("0.##", CultureInfo.CurrentCulture);
+        slider.ValueChanged += (_, _) =>
+        {
+            valueBox.Text = Format(slider.Value);
+            if (_loading || _active == null) return;
+            set(slider.Value);
+            _commitDebounce.Stop(); _commitDebounce.Start();
+        };
+        void AcceptNumber()
+        {
+            if (_loading || _active == null) return;
+            if (double.TryParse(valueBox.Text, NumberStyles.Float, CultureInfo.CurrentCulture, out var value) && double.IsFinite(value))
+                slider.Value = Math.Clamp(value, min, max);
+            valueBox.Text = Format(slider.Value);
+        }
+        valueBox.LostKeyboardFocus += (_, _) => AcceptNumber();
+        valueBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter) { AcceptNumber(); e.Handled = true; }
+            if (e.Key == Key.Escape) { valueBox.Text = Format(slider.Value); e.Handled = true; }
+        };
+        _sliderRefresh.Add(() =>
+        {
+            var loading = _loading;
+            _loading = true;
+            slider.Value = get(); valueBox.Text = Format(slider.Value);
+            _loading = loading;
+        });
+    }
+
+    void TriggerPreset_Click(object sender, RoutedEventArgs e)
+    {
+        var (press, release) = (((Button)sender).Tag as string) switch
+        {
+            "balanced" => (250.0, 200.0),
+            "smooth" => (700.0, 450.0),
+            _ => (0.0, 0.0),
+        };
+        var settings = _active.TriggerSimulation;
+        settings.LeftPressMs = settings.RightPressMs = press;
+        settings.LeftReleaseMs = settings.RightReleaseMs = release;
+        _commitDebounce.Stop();
+        CommitProfile();
+        foreach (var refresh in _sliderRefresh) refresh();
+    }
+
+    void RefreshTriggerActivationUi()
+    {
+        var settings = _active.TriggerSimulation;
+        TriggerHoldOnlyBox.IsChecked = settings.RequireHold;
+        InputId.TryParse(settings.HoldInput, out var hold);
+        TriggerHoldKeyBox.Text = hold.Display;
+        var conflicts = _active.FindConflicts(hold);
+        TriggerHoldHint.Text = settings.RequireHold
+            ? $"Hold {hold.Display} for the smooth timings below. Release it to switch immediately to instant triggers."
+            : "Smooth press and release timings are applied continuously.";
+        if (conflicts.Count > 0)
+            TriggerHoldHint.Text += " This key is also assigned to: " + string.Join(", ", conflicts.Select(control => Labels[control])) + ". It will do both.";
+        if (settings.RequireHold && conflicts.Count > 0) TriggerHoldHint.Foreground = Amber;
+        else TriggerHoldHint.SetResourceReference(TextBlock.ForegroundProperty, "SecondaryText");
+    }
+
+    void TriggerHoldOnly_Click(object sender, RoutedEventArgs e)
+    {
+        if (_loading || _active == null) return;
+        _commitDebounce.Stop();
+        _active.TriggerSimulation.RequireHold = TriggerHoldOnlyBox.IsChecked == true;
+        CommitProfile();
+    }
+
+    void ChangeTriggerHoldKey_Click(object sender, RoutedEventArgs e)
+    {
+        CaptureTitle.Text = "Smooth trigger hold key";
+        CaptureSub.Text = "Press a keyboard key, for example Ctrl, Shift or Alt.";
+        _captureHotkey = null;
+        _captureInput = input =>
+        {
+            if (input.Kind != InputKind.Key)
+            {
+                CaptureSub.Text = "Choose a keyboard key. Mouse buttons stay available for the triggers.";
+                return;
+            }
+            EndCapture();
+            _commitDebounce.Stop();
+            _active.TriggerSimulation.HoldInput = input.ToString();
+            CommitProfile();
+        };
+        ShowCaptureOverlay();
+    }
+
+    void ResetTriggerHoldKey_Click(object sender, RoutedEventArgs e)
+    {
+        _commitDebounce.Stop();
+        _active.TriggerSimulation.HoldInput = "Key:Ctrl";
+        CommitProfile();
+    }
+
     void Target_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (_loading || _active == null) return;
         _active.Mouse.Target = TargetCombo.SelectedIndex switch { 0 => MouseTarget.RightStick, 1 => MouseTarget.LeftStick, _ => MouseTarget.None };
         CommitProfile();
+    }
+
+    void RefreshMouseResponseMode()
+    {
+        var dynamicMode = _active.Mouse.Automatic;
+        DynamicMouseBox.IsChecked = dynamicMode;
+        SliderHost.IsEnabled = PresetCombo.IsEnabled = ApplyMousePresetButton.IsEnabled = !dynamicMode;
+        SliderHost.Opacity = dynamicMode ? 0.5 : 1;
+        DynamicSensitivitySettings.Visibility = dynamicMode ? Visibility.Visible : Visibility.Collapsed;
+        var loading = _loading;
+        _loading = true;
+        DynamicSensitivitySlider.Value = _active.Mouse.DynamicSensitivity;
+        DynamicSensitivityValue.Text = $"{_active.Mouse.DynamicSensitivity:0.00}×";
+        DynamicAccelerationSlider.Value = _active.Mouse.DynamicAcceleration;
+        DynamicAccelerationValue.Text = $"{_active.Mouse.DynamicAcceleration:P0}";
+        DynamicSmoothCenteringBox.IsChecked = _active.Mouse.DynamicSmoothCentering;
+        DynamicCenterHoldSlider.Value = _active.Mouse.DynamicCenterHoldMs;
+        DynamicCenterHoldValue.Text = $"{_active.Mouse.DynamicCenterHoldMs:0} ms";
+        _loading = loading;
+        MouseResponseHint.Text = dynamicMode
+            ? "Adjust overall sensitivity and the acceleration added to fast movement. Other manual values are kept."
+            : "Tune sensitivity and response manually below. Enable Dynamic for speed-based mouse acceleration.";
+    }
+
+    void DynamicMouse_Click(object sender, RoutedEventArgs e)
+    {
+        if (_loading || _active == null) return;
+        _commitDebounce.Stop();
+        _active.Mouse.Automatic = DynamicMouseBox.IsChecked == true;
+        CommitProfile();
+    }
+
+    void DynamicSensitivity_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (DynamicSensitivityValue == null) return;
+        DynamicSensitivityValue.Text = $"{e.NewValue:0.00}×";
+        if (_loading || _active == null || !_active.Mouse.Automatic) return;
+        _active.Mouse.DynamicSensitivity = e.NewValue;
+        _commitDebounce.Stop(); _commitDebounce.Start();
+    }
+
+    void DynamicAcceleration_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (DynamicAccelerationValue == null) return;
+        DynamicAccelerationValue.Text = $"{e.NewValue:P0}";
+        if (_loading || _active == null || !_active.Mouse.Automatic) return;
+        _active.Mouse.DynamicAcceleration = e.NewValue;
+        _commitDebounce.Stop(); _commitDebounce.Start();
+    }
+
+    void DynamicSmoothCentering_Click(object sender, RoutedEventArgs e)
+    {
+        if (_loading || _active == null) return;
+        _commitDebounce.Stop();
+        _active.Mouse.DynamicSmoothCentering = DynamicSmoothCenteringBox.IsChecked == true;
+        CommitProfile();
+    }
+
+    void DynamicCenterHold_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (DynamicCenterHoldValue == null) return;
+        DynamicCenterHoldValue.Text = $"{e.NewValue:0} ms";
+        if (_loading || _active == null || !_active.Mouse.Automatic) return;
+        _active.Mouse.DynamicCenterHoldMs = e.NewValue;
+        _commitDebounce.Stop(); _commitDebounce.Start();
     }
 
     void MouseCheck_Click(object sender, RoutedEventArgs e)
@@ -760,6 +1043,7 @@ public partial class MainWindow : Window
 
     void ApplyPreset_Click(object sender, RoutedEventArgs e)
     {
+        if (_active.Mouse.Automatic) return;
         if (PresetCombo.SelectedItem is not string n) return;
         MousePresets.All[n](_active.Mouse);
         CommitProfile();
@@ -828,8 +1112,7 @@ public partial class MainWindow : Window
             Services.SaveSettings(); Services.ApplyRuntimeSettings();
             RefreshSettingsUi();
         };
-        CaptureOverlay.Visibility = Visibility.Visible;
-        CaptureOverlay.Focus();
+        ShowCaptureOverlay();
     }
 
     void ResetHotkey_Click(object sender, RoutedEventArgs e)
@@ -898,6 +1181,7 @@ public partial class MainWindow : Window
     protected override void OnStateChanged(EventArgs e)
     {
         if (WindowState == WindowState.Minimized && Services.Settings.MinimizeToTray) Hide();
+        SyncMousePreview();
         base.OnStateChanged(e);
     }
 
@@ -916,8 +1200,12 @@ public partial class MainWindow : Window
     void ExitApp()
     {
         if (_exiting) return;
+        FlushPendingProfileChanges();
         _exiting = true;
         _ui.Stop();
+        _previewUi.Stop();
+        Services.Engine.PreviewMouse = false;
+        Services.Engine.ConfigureCursorPreview(false);
         if (_tray != null) { _tray.Visible = false; _tray.Dispose(); }
         ((App)Application.Current).Quit();
     }

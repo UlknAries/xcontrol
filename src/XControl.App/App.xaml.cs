@@ -1,5 +1,6 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Media;
 using Microsoft.Win32;
 using XControl.Core;
 
@@ -45,9 +46,47 @@ public partial class App : Application
 {
     Mutex? _single;
 
+    internal static void UpdateThemeResources()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        var dark = key?.GetValue("AppsUseLightTheme") is int value && value == 0;
+        var palette = new Dictionary<string, string>
+        {
+            ["PageBackground"] = dark ? "#202020" : "#F3F3F3",
+            ["CardBackground"] = dark ? "#2B2B2B" : "#FCFCFC",
+            ["CardBorder"] = dark ? "#3B3B3B" : "#E2E2E2",
+            ["PrimaryText"] = dark ? "#F5F5F5" : "#1A1A1A",
+            ["SecondaryText"] = dark ? "#BDBDBD" : "#626262",
+            ["NavigationHover"] = dark ? "#303030" : "#E9E9E9",
+            ["AccentBrush"] = dark ? "#60CDFF" : "#0067C0",
+            ["AccentSoft"] = dark ? "#203C4A" : "#E7F1FB",
+        };
+        foreach (var (name, color) in palette)
+        {
+            var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(color));
+            brush.Freeze();
+            Current.Resources[name] = brush;
+        }
+        if (SystemParameters.HighContrast)
+        {
+            Current.Resources["PageBackground"] = SystemColors.WindowBrush;
+            Current.Resources["CardBackground"] = SystemColors.WindowBrush;
+            Current.Resources["CardBorder"] = SystemColors.WindowTextBrush;
+            Current.Resources["PrimaryText"] = SystemColors.WindowTextBrush;
+            Current.Resources["SecondaryText"] = SystemColors.WindowTextBrush;
+            Current.Resources["NavigationHover"] = SystemColors.HighlightBrush;
+            Current.Resources["AccentBrush"] = SystemColors.HighlightBrush;
+            Current.Resources["AccentSoft"] = SystemColors.WindowBrush;
+        }
+    }
+
+    void ThemeChanged(object sender, UserPreferenceChangedEventArgs e) => Dispatcher.BeginInvoke(new Action(UpdateThemeResources));
+
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        UpdateThemeResources();
+        SystemEvents.UserPreferenceChanged += ThemeChanged;
         _single = new Mutex(true, "XControl.SingleInstance", out var first);
         if (!first)
         {
@@ -99,6 +138,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        SystemEvents.UserPreferenceChanged -= ThemeChanged;
         Services.Engine?.Dispose();
         base.OnExit(e);
     }

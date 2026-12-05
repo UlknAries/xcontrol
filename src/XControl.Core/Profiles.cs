@@ -3,6 +3,29 @@ using System.Text.Json.Serialization;
 
 namespace XControl.Core;
 
+/// <summary>Full-range trigger ramp durations. A duration of zero keeps the trigger instantaneous.</summary>
+public sealed class TriggerSimulationSettings
+{
+    public bool RequireHold { get; set; } = true;
+    public string HoldInput { get; set; } = "Key:Ctrl";
+    public double LeftPressMs { get; set; }
+    public double LeftReleaseMs { get; set; }
+    public double RightPressMs { get; set; }
+    public double RightReleaseMs { get; set; }
+
+    public TriggerSimulationSettings Clone() => (TriggerSimulationSettings)MemberwiseClone();
+
+    public void Clamp()
+    {
+        HoldInput = InputId.TryParse(HoldInput, out var input) && input.Kind == InputKind.Key
+            ? InputId.Key(input.Code).ToString() : "Key:Ctrl";
+        LeftPressMs = Math.Clamp(LeftPressMs, 0, 2000);
+        LeftReleaseMs = Math.Clamp(LeftReleaseMs, 0, 2000);
+        RightPressMs = Math.Clamp(RightPressMs, 0, 2000);
+        RightReleaseMs = Math.Clamp(RightReleaseMs, 0, 2000);
+    }
+}
+
 public sealed class Profile
 {
     public int SchemaVersion { get; set; } = 1;
@@ -13,6 +36,7 @@ public sealed class Profile
     /// <summary>Optional per-input analog scale (0..1), e.g. "Key:Shift": 0.5 for a half-pressed trigger.</summary>
     public Dictionary<string, double> InputScales { get; set; } = new();
     public MouseSettings Mouse { get; set; } = new();
+    public TriggerSimulationSettings TriggerSimulation { get; set; } = new();
     public bool BuiltIn { get; set; }
 
     public static readonly JsonSerializerOptions Json = new()
@@ -72,6 +96,7 @@ public sealed class Profile
         Bindings ??= new();
         InputScales ??= new();
         Mouse ??= new();
+        TriggerSimulation ??= new();
         foreach (var (c, list) in Bindings.ToList())
         {
             if (!Enum.IsDefined(c)) { Bindings.Remove(c); problems.Add($"Unknown control {c}."); continue; }
@@ -86,6 +111,7 @@ public sealed class Profile
             InputScales[k] = Math.Clamp(InputScales[k], 0, 1);
         }
         Mouse.Clamp();
+        TriggerSimulation.Clamp();
         return problems;
     }
 }
@@ -95,6 +121,8 @@ public sealed class CompiledProfile
 {
     readonly Dictionary<InputId, (PadControl Control, double Scale)[]> _map = new();
     public MouseSettings Mouse { get; }
+    public TriggerSimulationSettings TriggerSimulation { get; }
+    public InputId? TriggerHoldInput { get; }
     public int ActiveBindingCount { get; }
     public string Name { get; }
 
@@ -102,6 +130,13 @@ public sealed class CompiledProfile
     {
         Name = p.Name;
         Mouse = p.Mouse.Clone();
+        TriggerSimulation = p.TriggerSimulation.Clone();
+        TriggerSimulation.Clamp();
+        if (TriggerSimulation.RequireHold
+            && (TriggerSimulation.LeftPressMs > 0 || TriggerSimulation.LeftReleaseMs > 0
+                || TriggerSimulation.RightPressMs > 0 || TriggerSimulation.RightReleaseMs > 0)
+            && InputId.TryParse(TriggerSimulation.HoldInput, out var holdInput))
+            TriggerHoldInput = holdInput;
         var tmp = new Dictionary<InputId, List<(PadControl, double)>>();
         var count = 0;
         foreach (var (c, list) in p.Bindings)
@@ -117,7 +152,7 @@ public sealed class CompiledProfile
         ActiveBindingCount = count;
     }
 
-    public bool Handles(InputId id) => _map.ContainsKey(id);
+    public bool Handles(InputId id) => _map.ContainsKey(id) || TriggerHoldInput == id;
     public IEnumerable<InputId> Inputs => _map.Keys;
 
     /// <summary>Resolves held inputs plus the mouse stick (−1..1, +Y up) into a pad report.</summary>
